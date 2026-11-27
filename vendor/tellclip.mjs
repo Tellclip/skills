@@ -13,7 +13,8 @@ var __export = (target, all) => {
 var version_exports = {};
 __export(version_exports, {
   cliVersion: () => cliVersion,
-  isVersionOlder: () => isVersionOlder
+  isVersionOlder: () => isVersionOlder,
+  userAgentHeader: () => userAgentHeader
 });
 function isVersionOlder(candidate, minimum) {
   const candidateParts = numericVersion(candidate);
@@ -34,11 +35,12 @@ function numericVersion(version) {
   }
   return components.map(Number);
 }
-var cliVersion;
+var cliVersion, userAgentHeader;
 var init_version = __esm({
   "src/version.ts"() {
     "use strict";
-    cliVersion = true ? "0.3.1" : "dev";
+    cliVersion = true ? "0.3.2" : "dev";
+    userAgentHeader = { "user-agent": `tellclip-cli/${cliVersion}` };
   }
 });
 
@@ -238,6 +240,7 @@ async function connectOrLaunch() {
 }
 
 // src/auth.ts
+init_version();
 var appDefaultsDomain = "com.withmjp.tellclip";
 var appSessionKey = "TCAuthSession";
 var appleReferenceEpochMs = 9783072e5;
@@ -335,7 +338,7 @@ async function standaloneLogout(deps = {}) {
   if (session?.token) {
     await fetch(`${base}/api/auth/native/logout`, {
       method: "POST",
-      headers: { authorization: `Bearer ${session.token}` }
+      headers: { ...userAgentHeader, authorization: `Bearer ${session.token}` }
     }).catch(() => {
     });
   }
@@ -395,7 +398,7 @@ async function postJson(url, body) {
   try {
     response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...userAgentHeader, "content-type": "application/json" },
       body: JSON.stringify(body)
     });
   } catch {
@@ -568,7 +571,10 @@ Uploads require an active trial or subscription.
   rendering, saving, and sharing.
 - Tellclip's hosted MCP works with authenticated organization data: members,
   workspaces, uploaded clips, transcripts, frames, comments, and
-  organization-side clip settings.
+  organization-side clip settings. With only MCP OAuth (no CLI sign-in or API
+  key), it can also publish a finished MP4 as the signed-in person:
+  create_clip_upload, an HTTP PUT of the file outside MCP, then
+  complete_clip_upload.
 - Every organization has an Agents workspace for clips that are not for
   people: feedback recorded for a coding agent and short proof-of-work clips.
   Use MCP move_clip to file a clip there when that is what it is.
@@ -2692,6 +2698,7 @@ function parseSummaryInput(source) {
 }
 
 // src/upload.ts
+init_version();
 var maxUploadBytes = 5e9;
 var uploadUsage = "Usage: tellclip upload <file.mp4> [--title <title>] [--transcript <cues.json|file.vtt>] [--chapters <chapters.json>] [--summary <text>] [--thumbnail <seconds>]";
 var valueFlags = [
@@ -2846,6 +2853,7 @@ async function uploadFile(args, deps = {}) {
         method,
         redirect: "error",
         headers: {
+          ...userAgentHeader,
           authorization: `Bearer ${token}`,
           "content-type": "application/json"
         },
@@ -3016,7 +3024,7 @@ async function uploadFile(args, deps = {}) {
       await fetcher(`${base}/api/clip-uploads/${uploadId}`, {
         method: "DELETE",
         redirect: "error",
-        headers: { authorization: `Bearer ${token}` },
+        headers: { ...userAgentHeader, authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(5e3)
       }).catch(() => {
       });
@@ -4531,7 +4539,7 @@ async function api(deps, base, token, method, route, body) {
       response = await deps.fetch(`${base}${route}`, {
         method,
         redirect: "error",
-        headers: { authorization: `Bearer ${token}`, ...body === void 0 ? {} : { "content-type": "application/json" } },
+        headers: { ...userAgentHeader, authorization: `Bearer ${token}`, ...body === void 0 ? {} : { "content-type": "application/json" } },
         ...body === void 0 ? {} : { body: JSON.stringify(body) },
         signal: AbortSignal.timeout(6e4)
       });
@@ -4686,7 +4694,7 @@ async function download(deps, url, file, base, token) {
   const sameOrigin = new URL(url, base).origin === new URL(base).origin;
   await withRetries(deps, async () => {
     const response = await deps.fetch(new URL(url, base).toString(), {
-      ...sameOrigin ? { headers: { authorization: `Bearer ${token}` } } : {},
+      ...sameOrigin ? { headers: { ...userAgentHeader, authorization: `Bearer ${token}` } } : {},
       signal: AbortSignal.timeout(3e5)
     }).catch((error) => {
       throw new ApiError(0, "network_error", String(error));
