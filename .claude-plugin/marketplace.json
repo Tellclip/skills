@@ -11,10 +11,10 @@
       "source": {
         "source": "url",
         "url": "https://github.com/Tellclip/skills.git",
-        "ref": "v0.3.2"
+        "ref": "v0.3.3"
       },
       "description": "Record polished demos and work with shared Tellclip clips through MCP.",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "category": "productivity",
       "keywords": [
         "screen-recording",

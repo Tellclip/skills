@@ -39,7 +39,7 @@ var cliVersion, userAgentHeader;
 var init_version = __esm({
   "src/version.ts"() {
     "use strict";
-    cliVersion = true ? "0.3.2" : "dev";
+    cliVersion = true ? "0.3.3" : "dev";
     userAgentHeader = { "user-agent": `tellclip-cli/${cliVersion}` };
   }
 });
@@ -532,7 +532,14 @@ It requires Node.js 20 or later and FFmpeg, including ffprobe.
 Files must use 8-bit H.264 with 4:2:0 color and optional AAC audio.
 The size limit is 5 GB (5,000,000,000 bytes).
 Clips can be up to 60 minutes long.
-The result is {"clip_id":"\u2026","url":"\u2026","status":"ready"}. Progress goes to stderr.
+Titles are 1\u2013120 characters.
+The result is {"clip_id":"\u2026","url":"\u2026","share_url":"\u2026","status":"ready"}.
+\`url\` is the clip's short \`/v/\` link; \`share_url\` is the same link when
+the clip is public and null when it is private. Progress goes to stderr.
+If publication fails after the transfer, the error carries \`upload_id\` and a
+\`next\` command. Fix the cause and run it: the same file and flags plus
+\`--resume <upload_id>\`. It sends nothing again and only completes the upload.
+The "Validating video\u2026" line on stderr prints the id too.
 
 Tellclip does not transcribe uploads. You know what the video shows, so
 author the content and send it with the upload:
@@ -589,6 +596,29 @@ It does not authenticate the hosted MCP. For MCP OAuth, use \`/mcp\` or
 \`codex mcp login tellclip\` in Codex, or
 \`cursor-agent mcp login tellclip\` in Cursor. Authenticate when organization
 tools are needed.
+
+### Upload through MCP
+
+Use this only without CLI sign-in or an API key. The tool descriptions are
+the contract for every field; this is the order and the traps.
+
+1. Check the file with ffprobe first. The server checks it only at
+   completion, after the transfer.
+2. \`create_clip_upload\` with the title (1\u2013120 characters) and the exact
+   size in bytes. Add \`transcript_size_bytes\` to get a transcript URL.
+3. PUT the file with curl to the returned URL, outside MCP. Run a large file
+   in the background. If the sandbox blocks the request, allow \`upload_host\`.
+4. A transcript is WebVTT only: PUT a file that starts with \`WEBVTT\` to the
+   transcript URL, then pass \`transcript_uploaded\`. Cues JSON is rejected.
+5. \`complete_clip_upload\`. Chapter starts are seconds (90) or a timestamp
+   ("1:30").
+
+Every error names the next step. A rejected chapter, thumbnail or transcript
+does not lose the file: fix it and complete again with the same \`upload_id\`.
+A file that cannot be published, or an open upload you no longer need, goes
+to \`abort_clip_upload\`; that also frees a slot after \`too_many_uploads\`.
+The result's \`url\` is the short \`/v/\` link; \`share_url\` is null for a
+private clip.
 
 ## Agent Editing mode
 
@@ -2471,7 +2501,7 @@ USAGE
   tellclip --version
   tellclip upload <file.mp4> [--title <title>] [--transcript <cues.json|file.vtt>]
                   [--chapters <chapters.json>] [--summary <text>]
-                  [--thumbnail <seconds>]
+                  [--thumbnail <seconds>] [--resume <upload_id>]
   tellclip targets
   tellclip record (--browser | --window <id|title> | --app <name|bundle-id>
                   | --display <id|main> | --region <x,y,WxH>)
@@ -2547,6 +2577,10 @@ agent integrations, request Screen Recording permission, sign in, and test a cli
 --dry-run reports the steps without changes; --no-test and --no-login skip them.
 --project adds clip instructions to AGENTS.md (or an existing CLAUDE.md).
 --wait sets the permission and sign-in wait in seconds (default 120).
+
+upload titles are 1-120 characters. If publication fails after the transfer,
+the error carries upload_id and a next command: rerun with the same file and
+flags plus --resume <upload_id>. It skips the transfer and only completes.
 
 Browser single-step commands accept --label <text>, --hold <seconds>,
 --off-camera and --confirm. Targets are refs (e12), role:name (button:Create),
@@ -2700,13 +2734,14 @@ function parseSummaryInput(source) {
 // src/upload.ts
 init_version();
 var maxUploadBytes = 5e9;
-var uploadUsage = "Usage: tellclip upload <file.mp4> [--title <title>] [--transcript <cues.json|file.vtt>] [--chapters <chapters.json>] [--summary <text>] [--thumbnail <seconds>]";
+var uploadUsage = "Usage: tellclip upload <file.mp4> [--title <title>] [--transcript <cues.json|file.vtt>] [--chapters <chapters.json>] [--summary <text>] [--thumbnail <seconds>] [--resume <upload_id>]";
 var valueFlags = [
   "--title",
   "--transcript",
   "--chapters",
   "--summary",
-  "--thumbnail"
+  "--thumbnail",
+  "--resume"
 ];
 function parseUploadArgs(args) {
   let file;
@@ -2720,8 +2755,10 @@ function parseUploadArgs(args) {
   }
   if (!file) throw new UsageError("upload needs an MP4 file.");
   const title = (values["--title"] ?? path2.basename(file, path2.extname(file))).trim();
-  if (!title || title.length > 200)
-    throw new UsageError("Title must contain 1\u2013200 characters.");
+  if (!title || title.length > 120)
+    throw new UsageError("Title must contain 1\u2013120 characters.");
+  const resume = values["--resume"]?.trim();
+  if (resume === "") throw new UsageError("--resume needs an upload_id.");
   const resolve2 = (value) => value === void 0 ? void 0 : path2.resolve(value);
   const thumbnail = values["--thumbnail"] === void 0 ? void 0 : Number(values["--thumbnail"]);
   if (thumbnail !== void 0 && (values["--thumbnail"].trim() === "" || !Number.isFinite(thumbnail) || thumbnail < 0))
@@ -2732,8 +2769,20 @@ function parseUploadArgs(args) {
     transcript: resolve2(values["--transcript"]),
     chapters: resolve2(values["--chapters"]),
     summary: values["--summary"] === void 0 ? void 0 : parseSummaryInput(values["--summary"]),
-    thumbnail
+    thumbnail,
+    resume
   };
+}
+var shellWord = (value) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+function resumeCommand(options, uploadId) {
+  const words = ["tellclip", "upload", options.file, "--title", options.title];
+  if (options.transcript) words.push("--transcript", options.transcript);
+  if (options.chapters) words.push("--chapters", options.chapters);
+  if (options.summary !== void 0) words.push("--summary", options.summary);
+  if (options.thumbnail !== void 0)
+    words.push("--thumbnail", String(options.thumbnail));
+  words.push("--resume", uploadId);
+  return words.map(shellWord).join(" ");
 }
 async function readAuthoredFile(file) {
   return readFile2(file, "utf8").catch(() => {
@@ -2827,7 +2876,8 @@ function assertUploadOrigin(base) {
   }
 }
 async function uploadFile(args, deps = {}) {
-  const { file, title, ...authored } = parseUploadArgs(args);
+  const options = parseUploadArgs(args);
+  const { file, title, resume, ...authored } = options;
   const base = deps.base ?? normalizedWebBaseURL();
   assertUploadOrigin(base);
   const token = deps.token ?? uploadToken(base);
@@ -2905,94 +2955,97 @@ async function uploadFile(args, deps = {}) {
         "Pick a time inside the video.",
         2
       );
-    const upload = await request("", "POST", {
-      title,
-      size_bytes: info.size,
-      ...transcript === void 0 ? {} : { transcript_size_bytes: Buffer.byteLength(transcript) }
-    });
-    if (typeof upload.upload_id !== "string" || typeof upload.upload_url !== "string")
-      throw cliError(
-        "bad_response",
-        "The server returned an invalid upload response.",
-        void 0,
-        1
-      );
-    uploadId = upload.upload_id;
-    process.stderr.write("Uploading video\u2026\n");
-    const stream = handle.createReadStream({
-      start: 0,
-      end: info.size - 1,
-      autoClose: false
-    });
-    try {
-      const response = await fetcher(upload.upload_url, {
-        method: "PUT",
-        redirect: "error",
-        headers: {
-          "Content-Type": "video/mp4",
-          "Content-Length": String(info.size)
-        },
-        body: stream,
-        duplex: "half",
-        signal: AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(36e5)
-        ])
+    if (resume === void 0) {
+      const upload = await request("", "POST", {
+        title,
+        size_bytes: info.size,
+        ...transcript === void 0 ? {} : { transcript_size_bytes: Buffer.byteLength(transcript) }
       });
-      if (!response.ok)
-        throw cliError(
-          "upload_failed",
-          "File transfer failed.",
-          "Run the upload again.",
-          1
-        );
-      await response.body?.cancel();
-    } finally {
-      stream.destroy();
-    }
-    if (transcript !== void 0) {
-      if (typeof upload.transcript_upload_url !== "string")
+      if (typeof upload.upload_id !== "string" || typeof upload.upload_url !== "string")
         throw cliError(
           "bad_response",
-          "The server did not accept a transcript.",
-          "Update Tellclip's server or upload without --transcript.",
+          "The server returned an invalid upload response.",
+          void 0,
           1
         );
-      const response = await fetcher(upload.transcript_upload_url, {
-        method: "PUT",
-        redirect: "error",
-        headers: {
-          "Content-Type": "text/vtt; charset=utf-8",
-          "Content-Length": String(Buffer.byteLength(transcript))
-        },
-        body: transcript,
-        signal: AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(9e4)
-        ])
+      uploadId = upload.upload_id;
+      process.stderr.write("Uploading video\u2026\n");
+      const stream = handle.createReadStream({
+        start: 0,
+        end: info.size - 1,
+        autoClose: false
       });
-      if (!response.ok)
-        throw cliError(
-          "upload_failed",
-          "Transcript transfer failed.",
-          "Run the upload again.",
-          1
-        );
-      await response.body?.cancel();
-    }
+      try {
+        const response = await fetcher(upload.upload_url, {
+          method: "PUT",
+          redirect: "error",
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(info.size)
+          },
+          body: stream,
+          duplex: "half",
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(36e5)
+          ])
+        });
+        if (!response.ok)
+          throw cliError(
+            "upload_failed",
+            "File transfer failed.",
+            "Run the upload again.",
+            1
+          );
+        await response.body?.cancel();
+      } finally {
+        stream.destroy();
+      }
+      if (transcript !== void 0) {
+        if (typeof upload.transcript_upload_url !== "string")
+          throw cliError(
+            "bad_response",
+            "The server did not accept a transcript.",
+            "Update Tellclip's server or upload without --transcript.",
+            1
+          );
+        const response = await fetcher(upload.transcript_upload_url, {
+          method: "PUT",
+          redirect: "error",
+          headers: {
+            "Content-Type": "text/vtt; charset=utf-8",
+            "Content-Length": String(Buffer.byteLength(transcript))
+          },
+          body: transcript,
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(9e4)
+          ])
+        });
+        if (!response.ok)
+          throw cliError(
+            "upload_failed",
+            "Transcript transfer failed.",
+            "Run the upload again.",
+            1
+          );
+        await response.body?.cancel();
+      }
+    } else uploadId = resume;
     const content = {
       ...transcript === void 0 ? {} : { transcript_uploaded: true },
       ...authored.summary === void 0 ? {} : { summary: authored.summary },
       ...chapters === void 0 ? {} : { chapters },
       ...authored.thumbnail === void 0 ? {} : { thumbnail_seconds: authored.thumbnail }
     };
-    process.stderr.write("Validating video\u2026\n");
+    process.stderr.write(`Validating video\u2026 (upload_id ${uploadId})
+`);
     publishing = true;
     let complete;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         complete = await request(
-          `/${uploadId}/complete`,
+          `/${encodeURIComponent(uploadId)}/complete`,
           "POST",
           Object.keys(content).length ? content : void 0
         );
@@ -3014,9 +3067,12 @@ async function uploadFile(args, deps = {}) {
         1
       );
     }
+    const url = `${base}/v/${complete.share_token}`;
     return {
       clip_id: complete.clip_id,
-      url: `${base}/v/${complete.share_token}`,
+      url,
+      // An older server does not say whether the link is public; do not guess.
+      ...typeof complete.public_share_enabled === "boolean" ? { share_url: complete.public_share_enabled ? url : null } : {},
       status: "ready"
     };
   } catch (error) {
@@ -3029,14 +3085,22 @@ async function uploadFile(args, deps = {}) {
       }).catch(() => {
       });
     }
-    if (error instanceof EmitAndExit || error instanceof UsageError)
-      throw error;
-    throw cliError(
+    if (error instanceof UsageError) throw error;
+    const failure2 = error instanceof EmitAndExit ? error : cliError(
       "upload_failed",
       "Video upload failed.",
       "Check the file and connection, then try again.",
       1
     );
+    if (uploadId && publishing) {
+      const detail = failure2.payload.error;
+      detail.upload_id = uploadId;
+      detail.next = // These uploads are gone; repeating completion cannot succeed.
+      ["not_found", "upload_aborted", "upload_expired"].includes(
+        String(detail.code)
+      ) ? "Check the upload_id, or run the upload again without --resume." : `Fix the cause, then run: ${resumeCommand(options, uploadId)}`;
+    }
+    throw failure2;
   } finally {
     process.removeListener("SIGINT", cancel);
     process.removeListener("SIGTERM", cancel);

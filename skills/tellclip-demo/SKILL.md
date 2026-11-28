@@ -10,7 +10,7 @@ description: >
   authored transcript, QA, and upload.
   Records real product environments only — a mock needs explicit approval.
 metadata:
-  version: "0.3.2"
+  version: "0.3.3"
 ---
 
 # Recording a product demo with tellclip
@@ -49,7 +49,8 @@ organization operations itself.
   comments, and organization-side clip settings. It cannot record or edit a
   local draft. With only MCP OAuth (no CLI sign-in or API key), it can publish
   a finished MP4 as the signed-in person: `create_clip_upload`, an HTTP PUT of
-  the file outside MCP, then `complete_clip_upload`.
+  the file outside MCP, then `complete_clip_upload` (`abort_clip_upload` frees
+  an open upload). `tellclip guide` lists the steps and traps.
   Every organization has an Agents workspace for clips that are not for
   people (feedback recorded for a coding agent, short proof-of-work clips);
   file such a clip there with MCP `move_clip`.
