@@ -39,7 +39,7 @@ var cliVersion, userAgentHeader;
 var init_version = __esm({
   "src/version.ts"() {
     "use strict";
-    cliVersion = true ? "0.3.3" : "dev";
+    cliVersion = true ? "0.3.4" : "dev";
     userAgentHeader = { "user-agent": `tellclip-cli/${cliVersion}` };
   }
 });
@@ -1077,6 +1077,74 @@ CLI only: \`marks\` and the per-lane \`list\` commands (the agent reads
 \`preview\`, \`save\` and \`share\` \u2014 the in-app agent edits a draft; it does
 not record, browse or publish.
 
+Screenshots have the same parity: the screenshot editor's toolbar, these
+commands and the screenshot editor's own agent run the same app code.
+
+    screenshot capture               screenshot_capture (outside agents only)
+    screenshot get / look            screenshot_get / screenshot_look
+    screenshot edit                  screenshot_edit
+    screenshot save                  screenshot_save (outside agents only)
+
+## Screenshots \u2014 capture, mark up, check, save
+
+A screenshot is one PNG, not a clip: no time, no transcript, no share link.
+
+1. \`tellclip screenshot capture --app Safari\` (or \`--window\`, \`--display main\`,
+   \`--region x,y,WxH\`, \`--browser\` for the capture browser). It opens the shot in
+   Tellclip's screenshot editor behind the person's windows and leaves their
+   clipboard alone. The result has \`screenshot_id\` and \`image\`, a PNG path:
+   read it before you place anything.
+2. Every coordinate is in that picture's pixels (\`width\` x \`height\`), origin
+   top-left. Prefer text targets: \`{"text": "Save"}\` finds the words on the
+   screenshot for you (\`"nth": 2\` when they appear twice). \`tellclip screenshot get
+   --with-text\` lists every line with its rect. \`screenshot look x,y,WxH\`
+   shows a part at full resolution for small icons; it is look only.
+3. \`tellclip screenshot edit --json '<ops>'\`: one list, applied as one undo
+   step, all or nothing.
+
+       [{"crop": [380, 0, 1000, 620]},
+        {"add": "step", "target": {"rect": [420, 250, 820, 64]}},
+        {"add": "step", "target": {"text": "Save"}},
+        {"add": "blur", "target": {"text": "name@example.com"}},
+        {"style": {"background": "Bone", "padding": 0.06}}]
+
+   Kinds: arrow, line, rect, rounded_rect, ellipse, pen, text, step, blur,
+   spotlight. Options: color (red, orange, yellow, green, blue, black, white or
+   #RRGGBB), width (thin, medium, thick), fill. Arrows also take style (solid,
+   sharp, line for a thin line with an open head, two_way for a head at both
+   ends), curved (false draws it straight) and shadow (false drops it); left
+   out, they follow the editor's Arrow menu. Then \`{"update": id, \u2026}\`,
+   \`{"remove": id}\`, \`{"clear": true}\`, \`{"crop": [x, y, w, h]}\` or null,
+   \`{"style": {\u2026}}\` with the keys and legal values \`screenshot get\` lists, and
+   \`{"preset": "<name>"}\`.
+4. Read the new \`image\` and the \`warnings\` (marks off the image, labels over
+   each other, more than 6 marks). Fix and repeat. Then check the finished PNG
+   with \`tellclip screenshot get --view output\`.
+5. \`tellclip screenshot save --close\` writes it to the person's screenshots
+   folder and prints \`path\`. Add \`--copy\` only when they asked for the
+   clipboard.
+
+Design: a screenshot makes one point, and a reader must get it in two seconds.
+
+- Decide the one thing to see or do, and mark only that.
+- Crop to it with some context, then frame it with a background (padding
+  0.04-0.08).
+- One thing to see: one \`rounded_rect\` around the control itself (button,
+  field, row), not around the words on it. A text target on a filled control
+  (a dark button) grows to the control by itself; for an outlined control,
+  measure it with \`screenshot look\` and pass a rect.
+- A sequence: one numbered step beside each control, in reading order, at
+  most five. Steps replace arrows and labels.
+- Arrows only when a box cannot show it (a small icon). Never box and arrow
+  the same thing.
+- Labels only when the marks cannot say it: five words at most, sentence
+  case, the marks' color. Leave \`size\` out to match the text around them.
+- One color for every mark. Blur every copy of a private value, exactly.
+- Let Tellclip place steps, labels and arrows: empty space with room around
+  them, the steps of one call on one side, never on another mark or outside
+  the crop. Pass \`"side"\` or \`"at"\` only to fix a warning. Then check
+  \`--view output\`. If the point is not clear, remove marks.
+
 ## Transcript \u2014 author it after the edit
 
 Author the transcript after the edit, never while recording. An automated
@@ -1293,7 +1361,8 @@ var valueOptions = /* @__PURE__ */ new Set([
   "--title",
   "--summary",
   "--allow",
-  "--browser-name"
+  "--browser-name",
+  "--id"
 ]);
 var booleanFlags = /* @__PURE__ */ new Set([
   "--system-audio",
@@ -1314,7 +1383,10 @@ var booleanFlags = /* @__PURE__ */ new Set([
   "--stop",
   "--own-browser",
   "--confirm",
-  "--native"
+  "--native",
+  "--with-text",
+  "--copy",
+  "--close"
 ]);
 function parseArgs(args) {
   const parsed = { positional: [], options: /* @__PURE__ */ new Map(), flags: /* @__PURE__ */ new Set() };
@@ -1438,6 +1510,26 @@ function itemFields(usage, parsed) {
   if (end !== void 0) fields.end = double(end, "--end");
   return fields;
 }
+function captureTarget(parsed, command) {
+  const selectors = ["--browser", "--window", "--app", "--display", "--region"].filter((option) => parsed.options.has(option) || parsed.flags.has(option));
+  if (selectors.length !== 1) {
+    throw new UsageError(`${command} needs exactly one of --browser, --window, --app, --display, --region.`);
+  }
+  switch (selectors[0]) {
+    case "--browser":
+      return { browser: true };
+    case "--window": {
+      const value = parsed.options.get("--window");
+      return /^[+-]?\d+$/.test(value) ? { window_id: parseInt(value, 10) } : { window_title: value };
+    }
+    case "--app":
+      return { app: parsed.options.get("--app") };
+    case "--display":
+      return { display: parsed.options.get("--display") };
+    default:
+      return { region: regionObject(parsed.options.get("--region")) };
+  }
+}
 function editSpec(op, parsed, fields = {}) {
   const body = { op };
   const session = parsed.options.get("--session");
@@ -1457,33 +1549,77 @@ function makeRequestSpec(command, args) {
       if (!parsed.flags.has("--browser") || parsed.flags.has("--system-audio")) {
         body.system_audio = parsed.flags.has("--system-audio");
       }
-      const selectors = ["--browser", "--window", "--app", "--display", "--region"].filter((option) => parsed.options.has(option) || parsed.flags.has(option));
-      if (selectors.length !== 1) {
-        throw new UsageError("record needs exactly one of --browser, --window, --app, --display, --region.");
-      }
-      switch (selectors[0]) {
-        case "--browser":
-          body.browser = true;
-          break;
-        case "--window": {
-          const value = parsed.options.get("--window");
-          if (/^[+-]?\d+$/.test(value)) {
-            body.window_id = parseInt(value, 10);
-          } else {
-            body.window_title = value;
-          }
-          break;
-        }
-        case "--app":
-          body.app = parsed.options.get("--app");
-          break;
-        case "--display":
-          body.display = parsed.options.get("--display");
-          break;
-        default:
-          body.region = regionObject(parsed.options.get("--region"));
-      }
+      Object.assign(body, captureTarget(parsed, "record"));
       return { method: "POST", path: "/rpc/record", body };
+    }
+    case "screenshot": {
+      const subcommand = parsed.positional[0];
+      const body = (op, fields = {}) => {
+        const request = { op };
+        const id = parsed.options.get("--id");
+        if (id !== void 0) request.screenshot_id = id;
+        Object.assign(request, fields);
+        return { method: "POST", path: "/rpc/edit", body: request };
+      };
+      switch (subcommand) {
+        case "capture":
+          return body("screenshot_capture", captureTarget(parsed, "screenshot capture"));
+        case "get": {
+          const fields = {};
+          const view = parsed.options.get("--view");
+          if (view !== void 0) {
+            if (view !== "image" && view !== "output") throw new UsageError("--view must be image or output.");
+            fields.view = view;
+          }
+          if (parsed.flags.has("--with-text")) fields.text = true;
+          return body("screenshot_get", fields);
+        }
+        case "edit": {
+          const json = parsed.options.get("--json");
+          const file = parsed.options.get("--file");
+          let text;
+          if (json !== void 0) {
+            text = json;
+          } else if (file !== void 0) {
+            try {
+              text = readFileSync3(file, "utf8");
+            } catch {
+              throw new UsageError(`Could not read the ops file at ${file}.`, false);
+            }
+          } else {
+            text = readFileSync3(0, "utf8");
+          }
+          let value;
+          try {
+            value = JSON.parse(text);
+          } catch {
+            value = void 0;
+          }
+          const ops = Array.isArray(value) ? value : value?.ops;
+          if (!Array.isArray(ops)) {
+            throw new UsageError(
+              'screenshot edit needs a JSON list of ops: [{"add":"arrow","to":{"text":"Save"}}] or {"ops":[...]}.',
+              false
+            );
+          }
+          return body("screenshot_edit", { ops });
+        }
+        case "look": {
+          const rect = parsed.positional[1] ?? parsed.options.get("--rect");
+          if (rect === void 0 || parsed.positional.length > 2) {
+            throw new UsageError("screenshot look needs a rect: tellclip screenshot look 600,40,200x60.");
+          }
+          const region = regionObject(rect);
+          return body("screenshot_look", { rect: [region.x, region.y, region.width, region.height] });
+        }
+        case "save":
+          return body("screenshot_save", {
+            ...parsed.flags.has("--copy") ? { copy: true } : {},
+            ...parsed.flags.has("--close") ? { close: true } : {}
+          });
+        default:
+          throw new UsageError("Usage: tellclip screenshot capture|get|edit|look|save.");
+      }
     }
     case "stop":
       return {
@@ -2563,6 +2699,12 @@ USAGE
   tellclip preset list | preset apply <id> | preset save <name> | preset delete <id> [--session <s>]
   tellclip background add (--image <path> | --color <hex> | --gradient <from,to[,angle]>) [--session <s>]
   tellclip background remove <id> [--session <s>]
+  tellclip screenshot capture (--browser | --window <id|title> | --app <name|bundle-id>
+                  | --display <id|main> | --region <x,y,WxH>)
+  tellclip screenshot get [--view image|output] [--with-text] [--id <screenshot_id>]
+  tellclip screenshot edit (--json <ops> | --file <path>) [--id <screenshot_id>]   # or ops JSON on stdin
+  tellclip screenshot look <x,y,WxH> [--id <screenshot_id>]
+  tellclip screenshot save [--copy] [--close] [--id <screenshot_id>]
   tellclip preview [--session <s>]
   tellclip save [--out <path>] [--session <s>]
   tellclip share [--session <s>]
@@ -2606,7 +2748,8 @@ https://tellclip.com).
 
 All output is JSON. Edit and transcript cue times are seconds in the source
 recording; edit coordinates are normalized 0-1 from the top-left of the captured
-window. Run \`tellclip guide\` for the full agent workflow.`;
+window. Screenshot coordinates are pixels of the picture screenshot get
+returns, origin top-left. Run \`tellclip guide\` for the full agent workflow.`;
 
 // src/upload.ts
 import { execFile as execFile2 } from "node:child_process";
